@@ -415,6 +415,122 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1 *host)
 
 ---
 
+### C++ Modunuza Yerel Ayarlar Ekleme
+
+Oyuncuların **Duraklat → VISE Eklentileri → Modunuz** girdisini görmesi için `vise::Host::register_pause_entry` ile bir kez duraklatma girdisi kaydedin. Varsayılan yeri **VISE Eklentileri** içidir.
+Oyuncu girdiyi seçtiğinde bir [yerel Ayarlar sayfası](docs/ui/pause-settings.md#native-settings-pages) oluşturun, sekmeler, bölümler ve satırlar ekleyin, ardından `settings_page_open` çağrısından önce [`on_settings_page_closed`](docs/ui/pause-settings.md#closing-a-native-settings-page) işleyicisini kaydedin.
+
+**Değişen satırları yoklayın ve sayfayı kapanış geri çağrısında yok edin.** Oyuncular duraklatma menüsüne dönüp sonraki betik tikinizden önce başka bir mod açabilir. Sayfayı hemen serbest bırakmak, satırlarını 512'lik ortak havuza geri verir. Oyuncuların sayfayı son değerleriyle yeniden açabilmesi için duraklatma girdisini kayıtlı tutun.
+
+Çok sekmeli bir mod için **[gelişmiş ayarlar kılavuzunu](docs/ui/advanced-settings.md)** izleyin. Kılavuz kaydırıcıları ve listeleri, duraklatılmışken tekrarlanan ziyaretleri, eski ana bilgisayarları, başarısız okumaları ve temizliği, ayrıca düzenlemelerin C++ veya Luau'dan kaydedilmesini kapsar. Aşağıdaki örnek, bellekte tutulan tek bir anahtarı ele alır.
+
+<details>
+<summary><strong>Windows C++20 örneği — Etkin anahtarı ekleyin ve ziyaretler arasında hatırlayın</strong></summary>
+
+[C++ SDK](docs/sdk-quickstart.md) ve [Game UI başlığı](core/include/vise/game_ui.hpp) ile derleyin.
+Bu bağımsız eklenti, eski v1 ana bilgisayarlarda kapanış geri çağrısı bulunmadığından [Game UI tablosunun](docs/ui/c-abi.md) boyutunu denetler ve bu ana bilgisayarlarda kaydı atlar. Bunları zaten destekliyorsanız betik tiki yoklama yedeğinizi koruyun.
+
+```cpp
+#include <vise.hpp>
+#include <vise/game_ui.hpp>
+#include <atomic>
+#include <bit>
+#include <windows.h>
+
+namespace {
+vise_gameui_api_v1 ui{};
+vise_handle_t entry{};
+uint32_t page = 0, row = 0;
+uint32_t last_watched = 0;
+std::atomic<bool> enabled{true};
+
+void release_page()
+{
+    if (page)
+        ui.settings_page_destroy(ui.ctx, page);
+    page = row = 0;
+}
+
+void VISE_CALL closed(void*, uint32_t id)
+{
+    if (id != page)
+        return;
+    int32_t value = 0, changed = 0;
+    if (ui.settings_page_row_poll(ui.ctx, row, &value, nullptr, &changed) == VISE_OK && changed)
+        enabled.store(value != 0);
+    release_page();
+}
+
+bool build_page()
+{
+    if (ui.settings_page_create(ui.ctx, "My Mod", &page) != VISE_OK)
+        return false;
+    uint32_t tab = 0, section = 0;
+    vise_gameui_settings_row_desc_v1 toggle{};
+    toggle.size = sizeof(toggle);
+    toggle.kind = VISE_SETTINGS_ROW_BOOL;
+    toggle.label = "Enabled";
+    toggle.int_value = enabled.load();
+    toggle.int_default = 1;
+    if (ui.settings_page_tab_add(ui.ctx, page, "General", &tab) != VISE_OK ||
+        ui.settings_page_section_add(ui.ctx, tab, "Features", &section) != VISE_OK ||
+        ui.settings_page_row_add(ui.ctx, section, &toggle, &row) != VISE_OK ||
+        ui.on_settings_page_closed(ui.ctx, page, closed, nullptr) != VISE_OK)
+        return false;
+    last_watched = page;
+    return true;
+}
+
+int32_t VISE_CALL selected(void*, vise_handle_t)
+{
+    // Retry an accepted request that never reached the Settings screen.
+    static bool opening = false;
+    if (opening) return 1;
+    opening = true;
+    if ((!page && !build_page()) || ui.settings_page_open(ui.ctx, page) != VISE_OK)
+        release_page();
+    opening = false;
+    return 1;
+}
+} // namespace
+
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
+{
+    const vise::Host api(host);
+    if (auto status = api.check(); status != VISE_OK)
+        return status;
+    if (auto status = vise::fill_info(info, "my-mod", "1.0.0", "author"); status != VISE_OK)
+        return status;
+    using GetUI = int (VISE_CALL*)(void*, uint32_t);
+    auto core = GetModuleHandleW(L"vise_core.dll");
+    auto get = core ? std::bit_cast<GetUI>(GetProcAddress(core, "vise_core_get_gameui_api")) : nullptr;
+    if (!api.has_pause_menu() || !get || !get(&ui, sizeof(ui)) || !ui.available ||
+        ui.version != VISE_GAMEUI_API_VERSION ||
+        ui.size < offsetof(vise_gameui_api_v1, on_settings_page_closed) + sizeof(ui.on_settings_page_closed) ||
+        !ui.on_settings_page_closed)
+        return VISE_ERR_NOT_SUPPORTED;
+    return api.register_pause_entry("My Mod", selected, nullptr, nullptr, &entry);
+}
+
+VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
+{
+    vise::Host(host).unregister_pause_entry(entry);
+    // The callback may still be returning after clearing page.
+    if (last_watched)
+        ui.on_settings_page_closed(ui.ctx, last_watched, nullptr, nullptr);
+    release_page();
+}
+```
+
+`settings_page_open` işleminin `VISE_OK` döndürmesi, ViSE'ın isteği kabul ettiği anlamına gelir. Ekranı yine de oyunun oluşturması gerekir. Bu gerçekleşmezse kapanış olayı da olmaz. Girdiyi yeniden seçmek, daha fazla satır ayırmadan aynı sayfayı yeniden dener.
+
+Denemek için **Etkin** anahtarını kapatın, **VISE Eklentileri**'ne geri çıkın, ardından oyuna dönmeden **Modunuz** girdisini yeniden açın. Anahtar hâlâ kapalı olmalıdır. Örnek değeri bellekte saklar. Uygulamak veya diske kaydetmek için `enabled.load()` değerini betik tikinizden okuyun. Kapanış geri çağrısı kullanıcı arayüzü yolunda eşzamanlı çalışır; bu yüzden yalnızca betiğe özgü işleri içine koymayın.
+
+</details>
+
+---
+
+
 ## Derleme ve Test
 
 **Windows x64 Gereksinimleri:** Visual Studio 2022 (`MSVC 19.44+`), CMake `3.24+`.
@@ -570,6 +686,8 @@ cmake --install build/sdk --prefix "C:/path/to/VISE-SDK"
 - [Vehicle Forge Eklenti Araçları](docs/vehicle-addons.md) — Vehicle Forge ile hazırlanan özel GLB/glTF araçları kurun ve oluşturun: başlangıç VFS sözleşmesi, `vise-vfs` eklenti yoklaması, menüdeki Eklenti Araçları sayfası ve Luau keşfi
 - [Luau Mod Başlangıç Paketi ve Yardımcı Kütüphane](scripts/examples/README.md) — [`scripts/lib/`](scripts/lib/) standart kütüphanesi + tüm vitrin `.luau` modları ve kısayolları
 - [Yerel Oyun Arayüzü Başvurusu (`vise_gameui_api_v1` / `vise.gameui`)](docs/ui/README.md) — Yerel HUD bildirimleri, istemler, resimler, uyarı sayfaları, duraklatma/ayarlar satırları, telefon duvar kâğıdı/uygulamaları ve radyo çarkı entegrasyonu
+- [C++ Modunuza Yerel Ayarlar Ekleme](#c-modunuza-yerel-ayarlar-ekleme) — VISE Eklentileri girdisi kaydedin, ayarlar sayfası açın ve duraklatılmışken değişiklikleri okuyun
+- [Gelişmiş Yerel Ayarlar](docs/ui/advanced-settings.md) — Birden çok sekmeyi yönetin, toplu düzenlemeleri işleyin, eski ana bilgisayarları destekleyin ve ayarları C++ veya Luau'da kalıcı hale getirin
 - [Oyun Fonksiyonu Kancaları (C ABI 1.6)](docs/hooks.md) — `register_hook` / `unregister_hook`: bir oyun fonksiyonunun önüne, görüntü ofsetiyle, beklenen bayt denetimleri ve otomatik kaldırma ile bir C/C++ sapması yerleştirin
 - [C++20 Oyun Fonksiyonu Kancası Örneği](examples/cpp-hook-mod/README.md) — `MISC::GET_GAME_TIMER` işleyicisini kancalayan ve oyunun ona yaptığı çağrıları sayan bağımsız C++20 `.asi`
 - [C++20 Yerel Mod Şablonu](examples/cpp-native-mod/README.md) — `<vise_game.hpp>` ve `<vise_natives.hpp>` içeren bağımsız C++20 `.asi` şablonu
